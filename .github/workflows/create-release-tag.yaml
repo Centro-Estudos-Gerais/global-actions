@@ -3,14 +3,23 @@ on:
   workflow_call:
 jobs:
   create-tag:
+    # Guarda PA-267: só cria tag quando o PR foi EFETIVAMENTE MERGEADO.
+    # O gatilho dos chamadores é `pull_request: types: [closed]`, que também
+    # dispara em PR fechado SEM merge — isso criou a tag órfã 0.0.8 no
+    # ceg-app-token-manager (merge sintético refs/pull/N/merge fora de master).
+    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Code Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
-          fetch-depth: 0  
+          # PA-267: num evento `pull_request: closed` o github.ref aponta para
+          # refs/pull/N/merge (commit sintético que pode não estar em master).
+          # A tag precisa nascer no commit que está na branch protegida.
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 0
 
       - name: Get version from gradle.properties or package.json
         id: read-version
@@ -32,7 +41,18 @@ jobs:
           TIMESTAMP=$(date +"%Y-%m-%d %H:%M:%S")
           echo "timestamp=$TIMESTAMP" >> $GITHUB_OUTPUT
 
+      - name: Pula se a tag já existe (idempotência — PA-267)
+        id: exists
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/${{ steps.read-version.outputs.version }}" > /dev/null 2>&1; then
+            echo "tag_vai_ser_criada=false" >> $GITHUB_OUTPUT
+            echo "A tag ${{ steps.read-version.outputs.version }} já existe — nada a fazer (evita run failure por colisão)."
+          else
+            echo "tag_vai_ser_criada=true" >> $GITHUB_OUTPUT
+          fi
+
       - name: Create Tag
+        if: steps.exists.outputs.tag_vai_ser_criada == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

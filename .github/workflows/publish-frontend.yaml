@@ -1,0 +1,228 @@
+name: Build and Publish Frontend Image
+
+# ============================================================
+# Equivalente do publish-app.yaml para aplicações de FRONTEND (SPA Angular
+# servida por nginx). Mesmo contrato de saída da esteira das apps Quarkus
+# (ADR-011 §4): build -> testes unitários -> build/push da imagem Docker em
+# ghcr.io/<org>/<repo>:<version> (+ :latest quando isLatestTag) -> PR
+# `release/**` -> master.
+#
+# O que muda em relação ao publish-app.yaml (que é Gradle/Quarkus):
+#   - fonte de versão: `package.json` (não `gradle.properties`)
+#   - build:     `npm ci` + `ng build --configuration production`
+#   - testes:    Karma headless com cobertura (`ng test --watch=false --code-coverage`)
+#   - imagem:    Dockerfile multi-stage do próprio repositório (Node + nginx)
+#
+# Origem: PA-294 — o painel (ceg-app-control-panel) era a única app sem
+# publicação de imagem, o que deixava o `infra-test` preso no `build:` local e
+# produzia o aviso `[SEM IMAGEM]` em toda execução do pull_app_images.py.
+#
+# Uso (no repositório de frontend):
+#   jobs:
+#     build-and-publish:
+#       uses: Centro-Estudos-Gerais/global-actions/.github/workflows/publish-frontend.yaml@master
+#       secrets:
+#         GH_TOKEN: ${{ secrets.GH_TOKEN }}
+#       with:
+#         isLatestTag: ${{ inputs.isLatestTag || false }}
+# ============================================================
+
+on:
+    workflow_call:
+        inputs:
+            isLatestTag:
+                description: 'Is this the latest tag? (publica também a tag :latest)'
+                type: boolean
+                required: false
+                default: false
+            nodeVersion:
+                description: 'Versão do Node usada no build e nos testes'
+                type: string
+                required: false
+                default: '22'
+            buildCommand:
+                description: 'Comando de build de produção'
+                type: string
+                required: false
+                default: 'npx ng build --configuration production'
+            testCommand:
+                description: 'Comando dos testes unitários (headless + cobertura)'
+                type: string
+                required: false
+                default: 'npx ng test --watch=false --code-coverage'
+            dockerfile:
+                description: 'Dockerfile usado no build da imagem'
+                type: string
+                required: false
+                default: 'Dockerfile'
+            buildContext:
+                description: 'Contexto de build da imagem'
+                type: string
+                required: false
+                default: '.'
+        secrets:
+            GH_TOKEN:
+                required: true
+
+jobs:
+    setup-pipeline:
+        name: Build, testes e publicação da imagem (frontend)
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            packages: write
+            pull-requests: write
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v4
+
+            - name: Configura Node
+              uses: actions/setup-node@v4
+              with:
+                node-version: ${{ inputs.nodeVersion }}
+                cache: 'npm'
+
+            - name: Instala dependências
+              run: npm ci
+
+            - name: Build de produção
+              run: ${{ inputs.buildCommand }}
+
+            - name: Resolve o executável do Chrome
+              # Karma/ChromeHeadless precisa do binário; o ubuntu-latest traz
+              # `google-chrome-stable`, mas o fallback evita quebra em runner novo.
+              run: >
+                echo "CHROME_BIN=$(command -v google-chrome-stable || command -v
+                google-chrome || command -v chromium-browser || command -v chromium)"
+                >> $GITHUB_ENV
+
+            - name: Testes unitários (Karma, headless)
+              run: ${{ inputs.testCommand }}
+
+            - name: Resumo de cobertura
+              run: |
+                echo "## Build Report (frontend)" >> $GITHUB_STEP_SUMMARY
+                echo "| Item | Valor |" >> $GITHUB_STEP_SUMMARY
+                echo "|------|-------|" >> $GITHUB_STEP_SUMMARY
+                echo "| Repositorio | ${{ github.repository }} |" >> $GITHUB_STEP_SUMMARY
+                echo "| Branch | ${GITHUB_REF#refs/heads/} |" >> $GITHUB_STEP_SUMMARY
+                LCOV=$(ls coverage/*/lcov.info 2>/dev/null | head -1)
+                if [ -n "$LCOV" ]; then
+                  echo "| Cobertura | $LCOV ($(grep -c '^SF:' "$LCOV") arquivos) |" >> $GITHUB_STEP_SUMMARY
+                fi
+
+            - name: Lê a versão de package.json
+              id: get_version
+              run: |
+                VERSION=$(node -p "require('./package.json').version")
+                if [ -z "$VERSION" ] || [ "$VERSION" = "undefined" ]; then
+                  echo "::error::Não consegui ler .version de package.json."
+                  exit 1
+                fi
+                if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                  echo "::error::Versão '$VERSION' fora do formato semver."
+                  exit 1
+                fi
+                echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+                echo "Lendo versão do frontend: $VERSION"
+
+            - name: Generate Docker tag
+              id: generate_tag
+              run: |
+                REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+                TAG="ghcr.io/${REPO_LOWER}:${{ env.VERSION }}"
+                TAG_LATEST="ghcr.io/${REPO_LOWER}:latest"
+                echo "TAG=$TAG" >> "$GITHUB_ENV"
+                echo "TAG_LATEST=$TAG_LATEST" >> "$GITHUB_ENV"
+
+            - name: Set up Docker Buildx
+              uses: docker/setup-buildx-action@v3
+
+            - name: Login to GitHub Container Registry
+              uses: docker/login-action@v3
+              with:
+                registry: ghcr.io
+                username: ${{ github.actor }}
+                password: ${{ secrets.GH_TOKEN }}
+
+            - name: Build and push Docker image
+              uses: docker/build-push-action@v6
+              with:
+                context: ${{ inputs.buildContext }}
+                file: ${{ inputs.dockerfile }}
+                push: true
+                tags: ${{ env.TAG }}
+
+            - name: Build and push Docker image as latest tag
+              if: ${{ inputs.isLatestTag == true }}
+              uses: docker/build-push-action@v6
+              with:
+                context: ${{ inputs.buildContext }}
+                file: ${{ inputs.dockerfile }}
+                push: true
+                tags: ${{ env.TAG_LATEST }}
+
+            - name: Confirma a imagem publicado no registry
+              # Contra-prova de entrega: falha a esteira se a tag não estiver
+              # consultável no GHCR (evita "CI verde sem artefato", causa da PA-294).
+              run: |
+                docker buildx imagetools inspect "${{ env.TAG }}" >/dev/null \
+                  || (echo "::error::A imagem ${{ env.TAG }} não está disponível no GHCR." && exit 1)
+                echo "Imagem publicada: ${{ env.TAG }}"
+
+            - name: Generate report
+              run: |
+                echo "## Build Report" >> $GITHUB_STEP_SUMMARY
+                echo "| Item | Valor |" >> $GITHUB_STEP_SUMMARY
+                echo "|------|-------|" >> $GITHUB_STEP_SUMMARY
+                echo "| Version | \`${{ env.VERSION }}\` |" >> $GITHUB_STEP_SUMMARY
+                echo "| Repository | ${{ github.repository }} |" >> $GITHUB_STEP_SUMMARY
+                echo "| Image | \`${{ env.TAG }}\` |" >> $GITHUB_STEP_SUMMARY
+                echo "| Latest também publicada? | ${{ inputs.isLatestTag }} |" >> $GITHUB_STEP_SUMMARY
+                echo "| Build and push | ✅ Sucesso |" >> $GITHUB_STEP_SUMMARY
+                echo "" >> $GITHUB_STEP_SUMMARY
+                echo "To test the image, run the following commands:" >> $GITHUB_STEP_SUMMARY
+                echo '```sh' >> $GITHUB_STEP_SUMMARY
+                echo "docker pull ${{ env.TAG }}" >> $GITHUB_STEP_SUMMARY
+                echo "docker run -d -p 4200:80 ${{ env.TAG }}" >> $GITHUB_STEP_SUMMARY
+                echo '```' >> $GITHUB_STEP_SUMMARY
+
+            - name: Create Pull Request
+              id: create-pr
+              env:
+                GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+              run: |
+                BRANCH="${GITHUB_REF#refs/heads/}"
+                if [ -z "$BRANCH" ] || [ "$BRANCH" = "$GITHUB_REF" ]; then
+                  echo "PR_STATUS=no-branch" >> "$GITHUB_OUTPUT"
+                  echo "::notice::Execução não é de uma branch (workflow_dispatch/tag) — PR não aplicável."
+                  exit 0
+                fi
+                PR_EXISTS=$(gh pr list --head "$BRANCH" --state open --json number --jq 'length' 2>/dev/null || echo "0")
+                if [ "$PR_EXISTS" -gt 0 ]; then
+                  echo "PR_STATUS=exists" >> "$GITHUB_OUTPUT"
+                  echo "Pull Request já existe para $BRANCH — pulando."
+                  exit 0
+                fi
+                # Mesmo padrão do publish-app.yaml: a criação do PR não derruba o
+                # job quando o token disponível não tem permissão de abrir PR.
+                gh pr create \
+                  --title "Merge from $BRANCH into master" \
+                  --body "Merge automático via publish-frontend workflow (imagem ${{ env.TAG }} publicada)." \
+                  --base master \
+                  --head "$BRANCH" 2>&1 || true
+                echo "PR_STATUS=created" >> "$GITHUB_OUTPUT"
+
+            - name: Gerar Resumo do Workflow
+              env:
+                PR_STATUS: ${{ steps.create-pr.outputs.PR_STATUS }}
+              run: |
+                echo "## 🚀 Relatório do Workflow" >> $GITHUB_STEP_SUMMARY
+                echo "| Etapa  | Status |" >> $GITHUB_STEP_SUMMARY
+                echo "|--------|--------|" >> $GITHUB_STEP_SUMMARY
+                case "$PR_STATUS" in
+                  created)   echo "| Create-PR | ✅ Sucesso |" >> $GITHUB_STEP_SUMMARY ;;
+                  exists)    echo "| Create-PR | ⚠️ Já existia — pulado |" >> $GITHUB_STEP_SUMMARY ;;
+                  no-branch) echo "| Create-PR | ⏭️ Não aplicável (sem branch) |" >> $GITHUB_STEP_SUMMARY ;;
+                  *)         echo "| Create-PR | ❌ Erro: $PR_STATUS |" >> $GITHUB_STEP_SUMMARY ;;
+                esac

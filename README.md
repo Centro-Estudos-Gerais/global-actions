@@ -60,7 +60,7 @@ jobs:
 ```
 
 ### 5. `publish-app`
-This workflow is triggered manually via `workflow_call` and compiles the project, runs tests, generates a Docker image, and publishes it to the GitHub Container Registry. It can also tag the image as the latest version (`latest`) if specified.
+This workflow is triggered manually via `workflow_call` and compiles the project, runs tests, generates a Docker image, and publishes it to the GitHub Container Registry. It can also tag the image as the latest version (`latest`) if specified. It assumes a Quarkus/Gradle project (`gradle.properties` como fonte de versão).
 #### Usage Example
 ```yaml
 name: Publish App
@@ -80,3 +80,45 @@ jobs:
         with:
             isLatestTag: ${{ inputs.isLatestTag }}
 ```
+
+### 6. `publish-frontend`
+This workflow is triggered via `workflow_call` and is the **frontend equivalent** of `publish-app`: it runs `npm ci`, the production build and the unit tests, then builds and publishes the Docker image (Dockerfile multi-stage Node + nginx) to the GitHub Container Registry. The version source is `package.json`. It can also publish the image as `latest`.
+
+Criado na PA-294 para o `ceg-app-control-panel` (SPA Angular), que até então não publicava imagem e por isso deixava o `infra-test` preso no `build:` local.
+
+#### Usage Example
+```yaml
+name: CI
+on:
+  push:
+    branches: ['release/**']
+  workflow_dispatch:
+    inputs:
+      isLatestTag:
+        description: 'Is this the last tag?'
+        required: true
+        type: boolean
+        default: false
+jobs:
+  build-and-publish:
+    uses: Centro-Estudos-Gerais/global-actions/.github/workflows/publish-frontend.yaml@master
+    secrets:
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+    permissions:
+      contents: read
+      packages: write
+      pull-requests: write
+    with:
+      isLatestTag: ${{ inputs.isLatestTag || false }}
+```
+
+#### Inputs opcionais
+
+| Input | Default | Função |
+|---|---|---|
+| `isLatestTag` | `false` | publica também `ghcr.io/<org>/<repo>:latest` |
+| `nodeVersion` | `22` | versão do Node no build e nos testes |
+| `buildCommand` | `npx ng build --configuration production` | build de produção |
+| `testCommand` | `npx ng test --watch=false --code-coverage` | testes unitários (Karma headless) |
+| `dockerfile` | `Dockerfile` | Dockerfile usado na imagem |
+| `buildContext` | `.` | contexto de build da imagem |
